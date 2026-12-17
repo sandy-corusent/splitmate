@@ -1,0 +1,499 @@
+===============================================================================
+                     SPLITMATE - CODEBASE OVERVIEW & FLOW
+===============================================================================
+
+Splitmate is a single-page web app for splitting shared expenses within a
+group (a trip, a flat, a dinner club). Users sign up, create groups, invite
+people by email, log expenses, and see a simplified list of "who owes whom".
+
+There is NO backend yet. All data lives in the browser's localStorage, behind
+a single data-access module (src/data/storage.js) that is designed to be
+swapped for a Supabase implementation later without touching the UI.
+
+
+-------------------------------------------------------------------------------
+1. TECH STACK
+-------------------------------------------------------------------------------
+
+  - React 19            UI library (function components + hooks)
+  - React Router 7      Client-side routing (react-router-dom)
+  - Vite 8              Dev server and bundler
+  - Tailwind CSS 4      Styling, via the @tailwindcss/vite plugin
+  - localStorage        Persistence (temporary, local testing only)
+
+  Scripts (package.json):
+    npm run dev       -> start the Vite dev server
+    npm run build     -> production build into dist/
+    npm run preview   -> serve the production build locally
+
+  There are no tests and no linter config committed at the moment.
+
+
+-------------------------------------------------------------------------------
+2. DIRECTORY STRUCTURE
+-------------------------------------------------------------------------------
+
+  index.html                  HTML shell; mounts the app on <div id="root">
+  vite.config.js              Vite config: React plugin + Tailwind plugin
+  src/
+    main.jsx                  Entry point: seeds storage, renders providers
+    App.jsx                   Route table
+    index.css                 Tailwind import / global styles
+
+    context/
+      AuthContext.jsx         Auth state + login/register/logout (useAuth)
+
+    data/
+      storage.js              THE data layer. Only file touching localStorage
+
+    hooks/
+      useGroupData.js         Loads a group + expenses and derives balances
+
+    utils/
+      money.js                Cents/percent parsing, formatting, splitting
+      balances.js             Net balances + debt simplification algorithm
+
+    components/
+      AppLayout.jsx           Header + <Outlet/> for signed-in pages
+      AuthShell.jsx           Centered card layout for login/register
+      RouteGuards.jsx         RequireAuth / PublicOnly route wrappers
+      AddExpenseModal.jsx     Form for adding an expense (equal / percent)
+      Modal.jsx               Generic accessible modal dialog
+      BalanceLabel.jsx        "You're owed $X" / "You owe $X" / "All settled"
+      Logo.jsx                App logo
+      ui.jsx                  Button, Field, ErrorText, PendingBadge, inputClass
+
+    pages/
+      Landing.jsx             Public marketing page ("/")
+      Login.jsx               Sign-in form ("/login")
+      Register.jsx            Sign-up form ("/register")
+      Dashboard.jsx           Summary + list of user's groups ("/dashboard")
+      CreateGroup.jsx         New group form ("/group/new")
+      GroupDetail.jsx         Members, expenses, balances ("/group/:id")
+
+
+-------------------------------------------------------------------------------
+3. ARCHITECTURE AT A GLANCE
+-------------------------------------------------------------------------------
+
+  The code is organised in clear layers. Each layer only talks to the one
+  below it:
+
+     +--------------------------------------------------------------+
+     |  Pages & Components  (src/pages, src/components)             |
+     |  - render UI, hold form state, call actions                  |
+     +-------------------------+------------------------------------+
+                               |
+           useAuth()           |          useGroupData()
+     +-------------------------v------------+  +---------------------+
+     |  AuthContext (src/context)           |  |  hooks/useGroupData |
+     |  - current user, login/register      |  |  - group + balances |
+     +-------------------------+------------+  +----------+----------+
+                               |                          |
+                               |          +---------------v---------+
+                               |          |  utils/balances.js      |
+                               |          |  utils/money.js (pure)  |
+                               |          +-------------------------+
+     +-------------------------v-------------------------------------+
+     |  Data layer  (src/data/storage.js)                            |
+     |  - users, session, groups, expenses CRUD                      |
+     +-------------------------+-------------------------------------+
+                               |
+     +-------------------------v-------------------------------------+
+     |  window.localStorage   keys prefixed "splitmate:v1:"          |
+     +---------------------------------------------------------------+
+
+  Key design principles found in the code:
+
+  * Single data gateway: nothing except storage.js reads/writes localStorage.
+  * Money is ALWAYS integer cents. Percentages are ALWAYS integer basis
+    points (10000 = 100%). No floating-point arithmetic on money.
+  * Balances are NEVER stored. They are recomputed from the expense list
+    every time (pure functions in utils/balances.js).
+  * Expenses are soft-deleted (flagged isDeleted), never physically removed.
+  * Auth logic lives only in AuthContext; components just call useAuth().
+
+
+-------------------------------------------------------------------------------
+4. APP STARTUP FLOW
+-------------------------------------------------------------------------------
+
+  1. Browser loads index.html, which loads src/main.jsx.
+
+  2. main.jsx calls initStorage() BEFORE rendering anything:
+       - If "splitmate:v1:users" does not exist, it seeds 4 test accounts:
+           sandy@test.com, bob@test.com, rahul@test.com, eva@test.com
+           (all with password "password")
+       - Ensures "groups" and "expenses" keys exist (empty arrays).
+     It is safe to call on every load; it only writes missing keys.
+
+  3. The React tree is rendered:
+
+       <StrictMode>
+         <BrowserRouter>
+           <AuthProvider>      <- restores the user from the stored session
+             <App />           <- route table
+           </AuthProvider>
+         </BrowserRouter>
+       </StrictMode>
+
+  4. AuthProvider's initial state reads the session:
+       - getSessionUserId() -> userId from "splitmate:v1:session"
+       - getUserById(userId) -> the user record
+       - If the session points at a user that no longer exists, the session
+         is cleared.
+       - The password field is stripped (publicUser) before it is put in
+         React state.
+
+
+-------------------------------------------------------------------------------
+5. ROUTING & ROUTE GUARDS  (App.jsx, components/RouteGuards.jsx)
+-------------------------------------------------------------------------------
+
+  Route            Guard         Layout       Page
+  ---------------  ------------  -----------  -----------------
+  /                PublicOnly    -            Landing
+  /login           PublicOnly    AuthShell*   Login
+  /register        PublicOnly    AuthShell*   Register
+  /dashboard       RequireAuth   AppLayout    Dashboard
+  /group/new       RequireAuth   AppLayout    CreateGroup
+  /group/:id       RequireAuth   AppLayout    GroupDetail
+  *  (anything)    -             -            redirect to "/"
+
+  (* AuthShell is used inside the page component, not as a route layout.)
+
+  PublicOnly:
+    If a user IS signed in -> redirect to /dashboard. Otherwise render.
+
+  RequireAuth:
+    If NO user is signed in -> redirect to /login, passing
+    state.from = the path they tried to visit. After a successful login,
+    Login.jsx navigates back to state.from (or /dashboard by default).
+
+  AppLayout:
+    Header with the logo (link to /dashboard), the user's name and a
+    "Sign out" button (logout() then navigate to "/"). Child routes render
+    in <main> via <Outlet/>.
+
+
+-------------------------------------------------------------------------------
+6. AUTHENTICATION FLOW  (context/AuthContext.jsx)
+-------------------------------------------------------------------------------
+
+  useAuth() exposes: { user, login, register, logout }
+
+  login(email, password)
+    1. getUserByEmail(email)  (email is trimmed + lowercased)
+    2. Compare password in plain text.
+    3. On success: setSessionUserId(id), set React user state.
+    4. Returns { ok: true } or { ok: false, error: "..." }.
+
+  register({ name, email, password })
+    Validation (in this order):
+      - name not blank
+      - email matches /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+      - password at least 6 characters
+      - no existing account with that email
+    Then createUser(...) in storage.js, which ALSO activates any pending
+    group memberships for that email (see section 8). Finally the session is
+    set and the user is signed in immediately.
+
+  logout()
+    clearSession() and set user to null. Route guards then redirect.
+
+  SECURITY NOTE: passwords are stored and compared in plain text in
+  localStorage. This is explicitly marked as local-testing only and is
+  intended to be replaced by Supabase Auth.
+
+
+-------------------------------------------------------------------------------
+7. DATA MODEL  (data/storage.js)
+-------------------------------------------------------------------------------
+
+  All keys are prefixed with "splitmate:v1:". Values are JSON.
+
+  users     : User[]
+    { id, name, email (lowercased), password, createdAt }
+
+  session   : { userId, createdAt }  (or absent when signed out)
+
+  groups    : Group[]
+    {
+      id, name, createdBy (user id), createdAt,
+      members: [
+        { id (member id), email, userId | null }
+      ]
+    }
+
+    NOTE: a "member id" is different from a "user id". Expenses refer to
+    MEMBER ids. A member with userId = null is a "pending" invite for an
+    email that has not registered yet.
+
+  expenses  : Expense[]
+    {
+      id, groupId, description,
+      amountCents      (integer total),
+      date             ("YYYY-MM-DD"),
+      paidBy           (member id),
+      splitType        ("equal" | "percent"),
+      splits: [ { memberId, amountCents, percentBp? } ],
+      createdBy        (user id), createdAt,
+      isDeleted, deletedAt, deletedBy
+    }
+
+    splits[].amountCents is the authoritative share; the shares always sum
+    exactly to amountCents. percentBp is only kept for display.
+
+  IDs come from crypto.randomUUID() (with a timestamp/random fallback).
+  Timestamps are ISO strings.
+
+  Exported API:
+    initStorage()
+    normalizeEmail(email)
+    getUserById(id), getUserByEmail(email), createUser({name,email,password})
+    getSessionUserId(), setSessionUserId(id), clearSession()
+    getGroupsForUser(userId)  -> active-member groups, newest first, hydrated
+    getGroupById(groupId)     -> hydrated group or null
+    createGroup({ name, creatorId, memberEmails })
+    getExpensesForGroup(groupId, { includeDeleted })  -> newest date first
+    addExpense({...})
+    softDeleteExpense(expenseId, deletedBy)
+
+  "Hydration": getGroupById / getGroupsForUser / createGroup return groups
+  where each member also has:
+    name   -> registered user's name, or the email if pending
+    status -> "active" if linked to a user, otherwise "pending"
+
+
+-------------------------------------------------------------------------------
+8. GROUP CREATION FLOW  (pages/CreateGroup.jsx -> storage.createGroup)
+-------------------------------------------------------------------------------
+
+  1. User enters a group name and adds member emails one by one
+     (button or Enter key). Each email is:
+       - normalised (trim + lowercase)
+       - validated with EMAIL_RE
+       - rejected if it is the user's own email or a duplicate
+       - looked up: shown as the user's name if registered, otherwise with
+         a "pending" badge.
+
+  2. On submit, createGroup() in storage.js:
+       - adds the creator as the first member (active)
+       - adds each unique email as a member; userId is set if that email is
+         already registered, otherwise null (pending)
+       - saves the group and returns the hydrated version.
+
+  3. The page navigates to /group/<new id>.
+
+  Pending -> active:
+    When someone later registers with a pending email, createUser() scans
+    every group and fills in m.userId for matching pending members. From
+    then on the group appears on their dashboard. Pending members cannot see
+    the group (getGroupsForUser only matches userId), but they can still be
+    chosen as payer or participant in expenses.
+
+
+-------------------------------------------------------------------------------
+9. DASHBOARD FLOW  (pages/Dashboard.jsx)
+-------------------------------------------------------------------------------
+
+  1. getGroupsForUser(user.id) loads every group the user belongs to.
+  2. For each group:
+       - find the user's member record
+       - computeNetBalances(members, getExpensesForGroup(groupId))
+       - myBalance = net[myMemberId]
+  3. Summary cards:
+       Owed to you  = sum of positive myBalance values
+       You owe      = sum of negative myBalance values (as positive)
+       Net balance  = Owed to you - You owe
+  4. Group cards link to /group/:id and show member count + BalanceLabel.
+  5. With no groups, an empty state invites the user to create one.
+
+  The data is computed in useMemo keyed on user.id; since the dashboard
+  remounts whenever you navigate to it, it always shows fresh data.
+
+
+-------------------------------------------------------------------------------
+10. GROUP DETAIL FLOW  (pages/GroupDetail.jsx + hooks/useGroupData.js)
+-------------------------------------------------------------------------------
+
+  useGroupData(groupId):
+    - Reads the hydrated group and its non-deleted expenses.
+    - Runs computeGroupBalances(group, expenses) -> { net, settlements }.
+    - Keeps a "version" counter in state; calling reload() bumps it, which
+      re-runs the memo and so re-reads storage. Every write in the page is
+      followed by reload().
+
+  The page:
+    1. If the group does not exist OR the current user is not an active
+       member -> "Group not found" screen (acts as access control).
+    2. Header: group name + the user's own balance (BalanceLabel).
+    3. Members: chips with "(you)" and "pending" badges.
+    4. Expenses: newest first, showing description, payer, date, split
+       type, amount, and a Delete button.
+         Delete -> window.confirm -> softDeleteExpense(id, user.id)
+                -> reload(). The record stays in storage with
+                isDeleted = true and is excluded from lists and balances.
+    5. Balances: the simplified settlement list. Rows involving the current
+       user are sorted to the top and highlighted:
+         red    "You owe <name> $X"
+         green  "<name> owes you $X"
+         grey   "<A> owes <B> $X"  (between other members)
+    6. "Add expense" opens AddExpenseModal.
+
+
+-------------------------------------------------------------------------------
+11. ADD EXPENSE FLOW  (components/AddExpenseModal.jsx)
+-------------------------------------------------------------------------------
+
+  Fields: description, total amount, date (defaults to today), payer
+  (defaults to the current user), participants (all selected by default),
+  and split mode.
+
+  The modal only collects and validates data; it calls onSave(data) and the
+  parent (GroupDetail) persists it with addExpense().
+
+  Split mode "Equally":
+    splitEvenly(totalCents, participantIds)
+    -> base = floor(total / n); the leftover cents go one each to the first
+       participants, so shares always sum to the exact total.
+       e.g. $10.00 / 3 -> 334, 333, 333 cents.
+
+  Split mode "By percentage":
+    - Switching to this mode pre-fills even percentages
+      (3 people -> 33.34 / 33.33 / 33.33).
+    - Each input is parsed to basis points (parsePercentToBp, max 2 dp).
+    - A live indicator shows "X% left to assign" / "X% over 100%" /
+      "Adds up to 100%".
+    - Once the total is exactly 10000 bp, splitByPercent() computes
+      shares: each share is rounded down, then the leftover cents go to
+      the rows with the largest fractional remainders (largest remainder
+      method), so shares sum exactly to the total.
+    - Participants left at 0% are dropped from the saved splits.
+    - Each saved split also stores percentBp for display.
+
+  Validation on submit:
+    description required; amount > 0; date required; at least one
+    participant; in percent mode, valid inputs that sum to 100%.
+
+  Modal.jsx behaviour: closes on Escape or clicking the backdrop, locks
+  page scroll while open, focuses the first input, and uses
+  role="dialog" + aria-modal for accessibility.
+
+
+-------------------------------------------------------------------------------
+12. BALANCE CALCULATION  (utils/balances.js)
+-------------------------------------------------------------------------------
+
+  Step 1 - Net balances: computeNetBalances(members, expenses)
+    Start every member at 0. For each non-deleted expense:
+      net[paidBy]          += amountCents
+      net[split.memberId]  -= split.amountCents   (for every split)
+    Positive = this member is owed money. Negative = this member owes.
+    The values always sum to 0 across the group.
+
+  Step 2 - Debt simplification: simplifyDebts(net)
+    Goal: settle everything with the FEWEST possible payments.
+
+    Theory: with n people having a non-zero balance, if you can split them
+    into k disjoint subgroups that each sum to zero, each subgroup of size s
+    can be settled in s-1 payments. Total = n - k payments, so we want to
+    maximise k.
+
+    Implementation:
+      a) partitionZeroSum(entries) - bitmask dynamic programming over all
+         2^n subsets:
+           sum[mask] = total balance of the subset
+           dp[mask]  = max number of zero-sum subgroups within the subset
+         Then it walks back through the DP to recover an ordering whose
+         zero-sum prefixes mark the subgroup boundaries.
+      b) settleGreedy(subgroup) - within each subgroup, repeatedly match
+         the largest creditor with the largest debtor and pay
+         min(credit, debt), until everyone is at zero.
+
+    Safety cap: the exact DP is exponential, so it is only used when
+    n <= 16 (MAX_EXACT). Above that, everything is settled with plain
+    greedy matching (still at most n-1 payments).
+
+    Output: [{ from: memberId, to: memberId, amountCents }]
+
+  computeGroupBalances(group, expenses) is a wrapper returning
+  { net, settlements }.
+
+  Worked example:
+    A pays $90 for dinner split 3 ways between A, B, C.
+      net: A = +60, B = -30, C = -30
+      settlements: B -> A $30, C -> A $30
+
+
+-------------------------------------------------------------------------------
+13. MONEY UTILITIES  (utils/money.js)
+-------------------------------------------------------------------------------
+
+  parseAmountToCents("$1,200.50") -> 120050   (null if invalid, max 2 dp)
+  formatMoney(120050)             -> "$1,200.50"; whole dollars drop the
+                                     ".00" ("$1,800"). Always shows the
+                                     absolute value; the caller adds the
+                                     wording ("you owe" / "owes you").
+  splitEvenly(total, ids)         -> equal shares (see section 11)
+  FULL_PERCENT_BP = 10000
+  parsePercentToBp("12.5%")       -> 1250  (empty -> 0, invalid -> null)
+  formatPercent(3333)             -> "33.33"
+  splitByPercent(total, entries)  -> percentage shares (see section 11)
+  todayISO()                      -> local date "YYYY-MM-DD"
+  formatDate("2026-12-16")        -> "Dec 16, 2026"
+
+  Currency is fixed to USD, en-US formatting.
+
+
+-------------------------------------------------------------------------------
+14. SHARED UI PRIMITIVES  (components/ui.jsx and friends)
+-------------------------------------------------------------------------------
+
+  inputClass     Shared Tailwind classes for text inputs/selects
+  Button         variants: primary | secondary | ghost | danger
+  Field          label + control wrapper
+  ErrorText      red alert box (role="alert"); renders nothing when empty
+  PendingBadge   amber "pending" pill for unregistered members
+  BalanceLabel   green "You're owed", red "You owe", grey "All settled"
+  AuthShell      centered card with logo, title and footer link
+  Logo           brand mark
+
+  The visual language is Tailwind with an emerald accent, slate neutrals,
+  red for debts and amber for pending.
+
+
+-------------------------------------------------------------------------------
+15. END-TO-END USER JOURNEY (SUMMARY)
+-------------------------------------------------------------------------------
+
+  1. Visit "/" -> Landing page -> "Get started" or "Sign in".
+  2. Register (or log in with a seeded test account) -> session saved
+     -> redirected to /dashboard.
+  3. Dashboard shows totals and groups -> "Create group".
+  4. CreateGroup: name + member emails -> saved -> /group/:id.
+  5. GroupDetail: "Add expense" -> modal -> addExpense() -> reload()
+     -> expense list, net balances and simplified settlements update.
+  6. Delete an expense -> soft-deleted -> balances recomputed.
+  7. Back to Dashboard -> totals reflect all groups.
+  8. "Sign out" -> session cleared -> back to "/".
+
+
+-------------------------------------------------------------------------------
+16. CURRENT LIMITATIONS / THINGS TO KNOW
+-------------------------------------------------------------------------------
+
+  - Data lives only in this browser's localStorage: no sync between devices
+    or users, and clearing site data wipes everything.
+  - Plain-text passwords (local testing only; Supabase Auth planned).
+  - No way yet to edit expenses, record settle-up payments, edit/leave/
+    delete groups, or add members after a group is created.
+  - Single currency (USD).
+  - Any group member can delete any expense.
+  - No automated tests.
+  - Migration path: replace src/data/storage.js with a Supabase-backed
+    module exposing the same functions. Since storage.js is synchronous
+    today, moving to an async backend will also require the callers
+    (AuthContext, pages, useGroupData) to handle Promises / loading states.
+
+===============================================================================
